@@ -28,14 +28,14 @@ on:
         required: false
         default: "main"
       channel:
-        description: "候选包通道；Dev/Beta 当前仅发布 Mac Apple Silicon"
+        description: "候选包通道；Beta 先选 beta-core 生成五份内核，再选 all 打包"
         type: choice
         options: [stable, beta, dev]
         default: stable
       build_target:
         description: "构建目标；remaining-stable 保留已验收的 Mac ARM 包"
         type: choice
-        options: [all, darwin-arm64, remaining-stable]
+        options: [all, darwin-arm64, remaining-stable, beta-core]
         default: all
       reuse_core_run_id:
         description: "仅重建应用：复用已完成构建、签名、校验的冻结内核（保持 publish=false）"
@@ -59,7 +59,78 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
+  beta-core:
+    if: inputs.channel == 'beta' && inputs.build_target == 'beta-core' && !inputs.publish
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: darwin-arm64, runner: macos-latest, triple: aarch64-apple-darwin}
+          - {platform: darwin-amd64, runner: macos-26-intel, triple: x86_64-apple-darwin}
+          - {platform: windows-amd64, runner: windows-latest, triple: x86_64-pc-windows-gnu}
+          - {platform: linux-amd64, runner: ubuntu-latest, triple: x86_64-unknown-linux-gnu}
+          - {platform: linux-arm64, runner: ubuntu-24.04-arm, triple: aarch64-unknown-linux-gnu}
+    steps:
+      - name: Require frozen Beta sources
+        shell: bash
+        env:
+          CORE: ${{ inputs.core_ref }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$CORE" =~ ^[0-9a-f]{40}$ && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
+      - uses: actions/checkout@v4
+        with:
+          repository: eosaios/eos-core-rs
+          token: ${{ secrets.EOS_CORE_PAT }}
+          ref: ${{ inputs.core_ref }}
+          persist-credentials: false
+      - name: Check frozen production catalog
+        shell: bash
+        run: python3 scripts/verify-beta-catalog.py
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libpipewire-0.3-dev libdrm-dev libgbm-dev libwayland-dev libxdo-dev libxcb1-dev libxrandr-dev libxfixes-dev libxkbcommon-dev libegl-dev
+      - run: rustup target add ${{ matrix.triple }}
+      - name: Build locked native Core
+        env:
+          EOS_FROZEN_MODEL_CATALOG: ${{ github.workspace }}/catalogs/beta/model-catalog.json
+        run: cargo build --locked --release --target ${{ matrix.triple }} -p eos-core-bin
+      - name: Sign exact executable and verify source
+        shell: pwsh
+        env:
+          EOS_SIGNING_KEY: ${{ secrets.EOS_SIGNING_KEY }}
+          CORE: ${{ inputs.core_ref }}
+          TARGET: ${{ matrix.triple }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ((git rev-parse HEAD) -ne $env:CORE) { throw "Core revision changed" }
+          $exe = if ($IsWindows) { "eos-core.exe" } else { "eos-core" }
+          $inputFile = "target/$env:TARGET/release/$exe"
+          $key = Join-Path $env:RUNNER_TEMP "beta-core.pem"
+          New-Item -ItemType Directory -Force -Path target/release | Out-Null
+          Copy-Item $inputFile "target/release/$exe"
+          try {
+            [IO.File]::WriteAllText($key, $env:EOS_SIGNING_KEY)
+            Remove-Item Env:EOS_SIGNING_KEY
+            & pwsh -NoProfile -File scripts/package-public-artifact.ps1 -Target $env:TARGET -PrivateKeyPath $key
+            if ($LASTEXITCODE -ne 0) { throw "Signing failed" }
+          } finally { Remove-Item $key -Force -ErrorAction SilentlyContinue }
+          $manifest = Get-Content -Raw "pkg/coreapi/sidecar/core/$env:TARGET/manifest.json" | ConvertFrom-Json
+          if ($manifest.source_commit -ne $env:CORE -or $manifest.sha256.Replace("sha256:", "") -ne (Get-FileHash $inputFile).Hash) { throw "Core provenance mismatch" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beta-core-${{ matrix.platform }}
+          path: |
+            pkg/coreapi/sidecar/core/${{ matrix.triple }}/manifest.json
+            pkg/coreapi/sidecar/core/${{ matrix.triple }}/eos-core
+            pkg/coreapi/sidecar/core/${{ matrix.triple }}/eos-core.exe
+          retention-days: 3
+          if-no-files-found: error
   build:
+    if: inputs.build_target != 'beta-core'
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -453,7 +524,7 @@ jobs:
 
   release:
     name: Create GitHub Release
-    if: inputs.publish
+    if: inputs.publish && inputs.channel == 'stable'
     runs-on: ubuntu-latest
     needs: build
     steps:
