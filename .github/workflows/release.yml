@@ -81,7 +81,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ "$CORE" =~ ^[0-9a-f]{40}$ && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
+          [[ "$CORE" == a9d19bc4748642ee5ae36fafb5a7a9b8158b83a5 && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
       - uses: actions/checkout@v4
         with:
           repository: eosaios/eos-core-rs
@@ -98,6 +98,19 @@ jobs:
         env:
           EOS_FROZEN_MODEL_CATALOG: ${{ github.workspace }}/catalogs/beta/model-catalog.json
         run: cargo build --locked --release --target ${{ matrix.triple }} -p eos-core-bin
+      - name: Verify production inputs before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD -- scripts/package-public-artifact.ps1 crates/eos-core-protocol/schema.json catalogs/beta
+          python3 - <<'PYTHON'
+          import json, pathlib, sys
+          binary = pathlib.Path("target/${{ matrix.triple }}/release") / ("eos-core.exe" if sys.platform == "win32" else "eos-core")
+          data = binary.read_bytes()
+          digest = json.loads(pathlib.Path("catalogs/beta/model-catalog-manifest.json").read_bytes())["sha256"]
+          if digest.encode() not in data or b"EOS_NETWORK_INSPECT" in data:
+              raise SystemExit("Invalid Beta Core build")
+          PYTHON
       - name: Sign exact executable and verify source
         shell: pwsh
         env:
