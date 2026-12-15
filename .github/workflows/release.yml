@@ -35,7 +35,7 @@ on:
       build_target:
         description: "构建目标；remaining-stable 保留已验收的 Mac ARM 包"
         type: choice
-        options: [all, darwin-arm64, remaining-stable, beta-core]
+        options: [all, darwin-arm64, remaining-stable, beta-core, beta-intel-core]
         default: all
       reuse_core_run_id:
         description: "仅重建应用：复用已完成构建、签名、校验的冻结内核（保持 publish=false）"
@@ -60,19 +60,14 @@ env:
 
 jobs:
   beta-core:
-    if: inputs.channel == 'beta' && inputs.build_target == 'beta-core' && !inputs.publish
+    if: inputs.channel == 'beta' && (inputs.build_target == 'beta-core' || inputs.build_target == 'beta-intel-core') && !inputs.publish
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {platform: darwin-arm64, runner: macos-latest, triple: aarch64-apple-darwin}
-          - {platform: darwin-amd64, runner: macos-26-intel, triple: x86_64-apple-darwin}
-          - {platform: windows-amd64, runner: windows-latest, triple: x86_64-pc-windows-gnu}
-          - {platform: linux-amd64, runner: ubuntu-latest, triple: x86_64-unknown-linux-gnu}
-          - {platform: linux-arm64, runner: ubuntu-24.04-arm, triple: aarch64-unknown-linux-gnu}
+        include: ${{ fromJSON(inputs.build_target == 'beta-intel-core' && '[{"platform":"darwin-amd64","runner":"macos-26-intel","triple":"x86_64-apple-darwin"}]' || '[{"platform":"darwin-arm64","runner":"macos-latest","triple":"aarch64-apple-darwin"},{"platform":"darwin-amd64","runner":"macos-26-intel","triple":"x86_64-apple-darwin"},{"platform":"windows-amd64","runner":"windows-latest","triple":"x86_64-pc-windows-gnu"},{"platform":"linux-amd64","runner":"ubuntu-latest","triple":"x86_64-unknown-linux-gnu"},{"platform":"linux-arm64","runner":"ubuntu-24.04-arm","triple":"aarch64-unknown-linux-gnu"}]') }}
     steps:
       - name: Require frozen Beta sources
         shell: bash
@@ -104,12 +99,18 @@ jobs:
           set -euo pipefail
           git diff --exit-code HEAD -- scripts/package-public-artifact.ps1 crates/eos-core-protocol/schema.json catalogs/beta
           python3 - <<'PYTHON'
-          import json, pathlib, sys
+          import json, pathlib, subprocess, sys
           binary = pathlib.Path("target/${{ matrix.triple }}/release") / ("eos-core.exe" if sys.platform == "win32" else "eos-core")
           data = binary.read_bytes()
-          digest = json.loads(pathlib.Path("catalogs/beta/model-catalog-manifest.json").read_bytes())["sha256"]
-          if digest.encode() not in data or b"EOS_NETWORK_INSPECT" in data:
-              raise SystemExit("Invalid Beta Core build")
+          batch = json.loads(pathlib.Path("catalogs/beta/model-catalog-manifest.json").read_bytes())
+          embedded = json.loads(subprocess.check_output([str(binary.resolve()), "--model-catalog-manifest"], timeout=30))
+          if embedded.get('authority') != 'https://api.eosaios.com' or any(
+              embedded.get(k) != batch[k] for k in ('schema_version', 'revision', 'sequence', 'source_revision', 'sha256')
+          ):
+              raise SystemExit("Core runtime catalog mismatch")
+          if any(marker in data for marker in (b"EOS_NETWORK_INSPECT", b"dev_network_inspect_metadata_v1", b"dev_agent_review_calls_v1")):
+              raise SystemExit("Development capability found in Beta")
+          print("Runtime catalog verified:", embedded['revision'], embedded['sha256'], "literal:", embedded['sha256'].encode() in data)
           PYTHON
       - name: Sign exact executable and verify source
         shell: pwsh
@@ -143,7 +144,7 @@ jobs:
           retention-days: 3
           if-no-files-found: error
   beta-package:
-    if: inputs.channel == 'beta' && inputs.build_target != 'beta-core' && !inputs.publish
+    if: inputs.channel == 'beta' && inputs.build_target != 'beta-core' && inputs.build_target != 'beta-intel-core' && !inputs.publish
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}
@@ -312,7 +313,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   build:
-    if: inputs.channel != 'beta' && inputs.build_target != 'beta-core'
+    if: inputs.channel != 'beta' && inputs.build_target != 'beta-core' && inputs.build_target != 'beta-intel-core'
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ${{ matrix.runner }}
     strategy:
