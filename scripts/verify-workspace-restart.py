@@ -13,7 +13,10 @@ def main():
     parser.add_argument('--channel', choices=['stable', 'beta', 'dev'], default='stable')
     args = parser.parse_args()
     temporary = Path(os.environ['RUNNER_TEMP'])
-    if args.platform.startswith('windows-'):
+    if args.channel == 'beta' and not args.platform.startswith('darwin-'):
+        executable = 'eos-core.exe' if args.platform.startswith('windows-') else 'eos-core'
+        core = Path(os.environ['BETA_INSTALL']) / 'core' / args.triple / executable
+    elif args.platform.startswith('windows-'):
         core = temporary / 'EOS-protocol-check/core' / args.triple / 'eos-core.exe'
     elif args.platform.startswith('linux-'):
         core = temporary / 'eos-protocol-data/eos-app/core' / args.triple / 'eos-core'
@@ -32,7 +35,7 @@ def main():
     report = Path('dist') / f'workspace-restart-{args.platform}.txt'
     result = subprocess.run(
         ['go', 'test', './internal/app', './internal/adapter', '-run', tests, '-count=1', '-v'],
-        env={**os.environ, 'EOS_WORKSPACE_RESTART_CORE': str(core),
+        env={**os.environ, 'EOS_WORKSPACE_RESTART_CORE': str(core), 'EOS_WORKSPACE_RESTART_CHANNEL': args.channel,
              'EOS_MEMORIES_GENERATE': '0', 'EOS_MEMORIES_USE': '0'},
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
     )

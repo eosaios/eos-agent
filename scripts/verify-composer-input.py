@@ -14,6 +14,9 @@ sys.dont_write_bytecode = True
 
 def packaged_core(args):
     temporary = Path(os.environ['RUNNER_TEMP'])
+    if args.channel == 'beta' and not args.platform.startswith('darwin-'):
+        executable = 'eos-core.exe' if args.platform.startswith('windows-') else 'eos-core'
+        return Path(os.environ['BETA_INSTALL']) / 'core' / args.triple / executable
     if args.platform.startswith('windows-'):
         return temporary / 'EOS-protocol-check/core' / args.triple / 'eos-core.exe'
     if args.platform.startswith('linux-'):
@@ -71,16 +74,17 @@ def verify(core, directory):
         def budget(model, text):
             return rpc.call('model/input_budget', {'model_name': models[model]['name'], 'text': text})
 
-        text = 'hello ' * 8
+        text = 'abcd' * 8
         exact = budget('composer-small', text.strip())
         assert exact == {'model_name': models['composer-small']['name'], 'estimated_tokens': 8, 'max_input_tokens': 8}, exact
         large = budget('composer-large', text.strip())
         assert large == {**exact, 'model_name': models['composer-large']['name'], 'max_input_tokens': 256}, large
-        unknown = budget('composer-unknown', 'hello')
+        unknown = budget('composer-unknown', 'test')
         assert unknown == {'model_name': models['composer-unknown']['name'], 'estimated_tokens': 1, 'max_input_tokens': None}, unknown
         unicode = budget('composer-large', '中文 👩🏽‍💻\nplain text')
         assert 0 < unicode['estimated_tokens'] <= 256
         assert budget('composer-small', '') == {**exact, 'estimated_tokens': 0}
+        rpc.connection(action='enable_models', id=saved['connections'][0]['id'], model_names=[models['composer-small']['name']])
         rpc.call('model/activate', {'name': models['composer-small']['name']})
         session = rpc.call('session/create', {'workspace_root': str(workspace)})
         try:

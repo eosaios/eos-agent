@@ -142,8 +142,177 @@ jobs:
             pkg/coreapi/sidecar/core/${{ matrix.triple }}/eos-core.exe
           retention-days: 3
           if-no-files-found: error
+  beta-package:
+    if: inputs.channel == 'beta' && inputs.build_target != 'beta-core' && !inputs.publish
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: darwin-arm64, runner: macos-latest, triple: aarch64-apple-darwin}
+          - {platform: darwin-amd64, runner: macos-26-intel, triple: x86_64-apple-darwin}
+          - {platform: windows-amd64, runner: windows-latest, triple: x86_64-pc-windows-gnu}
+          - {platform: linux-amd64, runner: ubuntu-latest, triple: x86_64-unknown-linux-gnu}
+          - {platform: linux-arm64, runner: ubuntu-24.04-arm, triple: aarch64-unknown-linux-gnu}
+    env:
+      VERSION: ${{ inputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.triple }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Validate immutable inputs
+        shell: bash
+        env:
+          APP: ${{ inputs.src_ref }}
+          CLI: ${{ inputs.cli_ref }}
+          CORE: ${{ inputs.core_ref }}
+          MODE: ${{ inputs.build_target }}
+        run: |
+          set -euo pipefail
+          [[ "$MODE" == all && "$APP" =~ ^[0-9a-f]{40}$ && "$CLI" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CORE" == a9d19bc4748642ee5ae36fafb5a7a9b8158b83a5 && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
+      - uses: actions/checkout@v4
+        with:
+          path: release-tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: eosaios/eos-app-src
+          ref: ${{ inputs.src_ref }}
+          token: ${{ secrets.EOS_CORE_PAT }}
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: eosaios/eos
+          ref: ${{ inputs.cli_ref }}
+          persist-credentials: false
+          path: eos-cli
+      - uses: actions/checkout@v4
+        with:
+          repository: eosaios/eos-core-rs
+          ref: ${{ inputs.core_ref }}
+          token: ${{ secrets.EOS_CORE_PAT }}
+          persist-credentials: false
+          path: eos-core-rs
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: app/go.mod
+          cache: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Resolve locked team and browser dependencies
+        shell: bash
+        working-directory: app
+        env:
+          EOS_SOURCE_TOKEN: ${{ secrets.EOS_CORE_PAT }}
+        run: |
+          set -euo pipefail
+          git config --global url."https://x-access-token:${EOS_SOURCE_TOKEN}@github.com/".insteadOf https://github.com/
+          trap 'git config --global --unset-all url."https://x-access-token:${EOS_SOURCE_TOKEN}@github.com/".insteadOf' EXIT
+          git clone --quiet --no-checkout https://github.com/eosaios/eos-agent-team.git ../team
+          go mod download
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config libpipewire-0.3-dev libdrm-dev libgbm-dev libwayland-dev libxdo-dev xdg-utils desktop-file-utils
+      - name: Stage only the verified signed pair
+        shell: bash
+        working-directory: app
+        run: |
+          set -euo pipefail
+          python3 ../eos-core-rs/scripts/verify-beta-catalog.py
+          python3 tools/check_beta_build.py --version "${VERSION#v}" --target "$TARGET"
+      - if: runner.os == 'Windows'
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.5
+      - name: Package the native Beta
+        shell: bash
+        working-directory: app
+        env:
+          EOS_TEAM_REPO: ${{ github.workspace }}/team
+          CGO_ENABLED: '1'
+        run: |
+          set -euo pipefail
+          go run ./scripts/build_release.go -channel beta -version "$VERSION" -commit "$(git rev-parse HEAD)" \
+            -model-catalog-manifest ../eos-core-rs/catalogs/beta/model-catalog-manifest.json \
+            -build-date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" -out dist -targets "${PLATFORM/-//}"
+      - name: Verify independent per-user Windows installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: app
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = (Resolve-Path "dist/eos-agent_$($env:VERSION.TrimStart('v'))_$env:PLATFORM").Path
+          & iscc "/DMyAppVersion=$env:VERSION" "/DStageDir=$stage" installer/beta.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno setup failed" }
+          $install = Join-Path $env:LOCALAPPDATA "Programs/EOS Agent Beta"
+          $handler = 'HKCU:\Software\Classes\eosagent\shell\open\command'
+          $before = (Get-Item $handler -ErrorAction SilentlyContinue)?.GetValue('')
+          $setup = (Resolve-Path "dist/eos-agent-setup-$env:VERSION.exe").Path
+          foreach ($attempt in 1..2) {
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NoLaunch=1' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Beta installation failed" }
+            $command = (Get-Item 'HKCU:\Software\Classes\eosagent-beta\shell\open\command').GetValue('')
+            if ($command -ne ('"' + (Join-Path $install 'eos-agent.exe') + '" "%1"')) { throw "Wrong Beta handler" }
+            if ((Get-Item $handler -ErrorAction SilentlyContinue)?.GetValue('') -ne $before) { throw "Stable handler changed" }
+          }
+          "BETA_INSTALL=$install" >> $env:GITHUB_ENV
+      - name: Check Linux installation in an isolated XDG root
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: app
+        run: |
+          set -euo pipefail
+          export XDG_DATA_HOME="$RUNNER_TEMP/eos-protocol-data" XDG_CONFIG_HOME="$RUNNER_TEMP/eos-protocol-config"
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/eos-app"
+          echo stable > "$XDG_DATA_HOME/eos-app/eos-agent"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "dist/eos-agent_${VERSION#v}_$PLATFORM.tar.gz" -C "$RUNNER_TEMP/unpacked"
+          installer=$(find "$RUNNER_TEMP/unpacked" -name install.sh -type f)
+          test -x "$installer"
+          mkdir -p "$XDG_DATA_HOME/applications"
+          echo sentinel > "$XDG_DATA_HOME/applications/eos-agent.desktop"
+          stable_handler=$(xdg-mime query default x-scheme-handler/eosagent || true)
+          "$installer"
+          "$installer"
+          grep -qx stable "$XDG_DATA_HOME/eos-app/eos-agent"
+          test "$(xdg-mime query default x-scheme-handler/eosagent-beta)" = eos-agent-beta.desktop
+          grep -qx sentinel "$XDG_DATA_HOME/applications/eos-agent.desktop"
+          test "$(xdg-mime query default x-scheme-handler/eosagent || true)" = "$stable_handler"
+          echo "BETA_INSTALL=$XDG_DATA_HOME/eos-app-beta" >> "$GITHUB_ENV"
+      - name: Test the staged application and installed Core
+        shell: bash
+        working-directory: app
+        run: |
+          set -euo pipefail
+          export EOS_MODEL_CAPABILITY_CATALOG_URL=fixture://isolated/no-external-catalog
+          python3 ../release-tools/scripts/verify-beta-package.py
+          python3 ../release-tools/scripts/verify-workspace-restart.py --channel beta --platform "$PLATFORM" --triple "$TARGET" --version "$VERSION"
+          python3 ../release-tools/scripts/verify-composer-input.py --channel beta --platform "$PLATFORM" --triple "$TARGET" --version "$VERSION"
+      - name: Verify Windows uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $uninstall = Join-Path $env:BETA_INSTALL 'unins000.exe'
+          $p = Start-Process $uninstall -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path 'HKCU:\Software\Classes\eosagent-beta') -or (Test-Path "$env:BETA_INSTALL/eos-agent.exe")) { throw 'Beta uninstall failed' }
+      - name: Frontend regression
+        if: matrix.platform == 'linux-amd64'
+        working-directory: app/frontend
+        run: npm test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beta-package-${{ matrix.platform }}
+          path: |
+            app/dist/eos-agent_*_darwin-*.tar.gz
+            app/dist/eos-agent_*_linux-*.tar.gz
+            app/dist/eos-agent-setup-v*-beta.*.exe
+            app/dist/beta-proof-*.json
+          if-no-files-found: error
+          retention-days: 3
   build:
-    if: inputs.build_target != 'beta-core'
+    if: inputs.channel != 'beta' && inputs.build_target != 'beta-core'
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -164,9 +333,7 @@ jobs:
           CORE_RUN: ${{ inputs.reuse_core_run_id }}
         run: |
           set -euo pipefail
-          if [ "$CHANNEL" = beta ]; then
-            [[ "$VERSION" == *-beta.* && "$BUILD_TARGET" = darwin-arm64 && "$PUBLISH" != true ]] || { echo "::error::Beta requires its Mac candidate target and publish=false"; exit 1; }
-          elif [ "$CHANNEL" = dev ]; then
+          if [ "$CHANNEL" = dev ]; then
             [[ "$VERSION" == *-dev.* && "$BUILD_TARGET" = darwin-arm64 && "$PUBLISH" != true ]] || { echo "::error::Dev requires its sandbox Mac candidate target and publish=false"; exit 1; }
           else
             [[ "$VERSION" != *-* ]] || { echo "::error::Stable version cannot be a prerelease"; exit 1; }
