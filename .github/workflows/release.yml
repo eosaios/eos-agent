@@ -35,7 +35,7 @@ on:
       build_target:
         description: "构建目标；remaining-stable 保留已验收的 Mac ARM 包"
         type: choice
-        options: [all, darwin-arm64, remaining-stable, beta-core, beta-intel-core]
+        options: [all, darwin-arm64, remaining-stable, beta-core, beta-intel-core, beta-preflight]
         default: all
       reuse_core_run_id:
         description: "仅重建应用：复用已完成构建、签名、校验的冻结内核（保持 publish=false）"
@@ -143,8 +143,67 @@ jobs:
             pkg/coreapi/sidecar/core/${{ matrix.triple }}/eos-core.exe
           retention-days: 3
           if-no-files-found: error
+  beta-dependencies:
+    if: inputs.channel == 'beta' && inputs.build_target == 'beta-preflight' && !inputs.publish
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate frozen dependencies
+        shell: bash
+        env:
+          APP: ${{ inputs.src_ref }}
+          CLI: ${{ inputs.cli_ref }}
+          CORE: ${{ inputs.core_ref }}
+        run: |
+          [[ "$APP" =~ ^[0-9a-f]{40}$ && "$CLI" =~ ^[0-9a-f]{40}$ && "$CORE" == a9d19bc4748642ee5ae36fafb5a7a9b8158b83a5 ]]
+      - uses: actions/checkout@v4
+        with:
+          repository: eosaios/eos-app-src
+          ref: ${{ inputs.src_ref }}
+          token: ${{ secrets.EOS_CORE_PAT }}
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: eosaios/eos
+          ref: ${{ inputs.cli_ref }}
+          persist-credentials: false
+          path: eos-cli
+      - uses: actions/checkout@v4
+        with:
+          repository: eosaios/eos-core-rs
+          ref: ${{ inputs.core_ref }}
+          token: ${{ secrets.EOS_CORE_PAT }}
+          persist-credentials: false
+          path: eos-core-rs
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: app/go.mod
+          cache: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: Resolve locked team and browser dependencies
+        shell: bash
+        working-directory: app
+        env:
+          EOS_SOURCE_TOKEN: ${{ secrets.EOS_CORE_PAT }}
+        run: |
+          set -euo pipefail
+          git config --global url."https://x-access-token:${EOS_SOURCE_TOKEN}@github.com/".insteadOf https://github.com/
+          trap 'git config --global --unset-all url."https://x-access-token:${EOS_SOURCE_TOKEN}@github.com/".insteadOf' EXIT
+          git clone --quiet --no-checkout https://github.com/eosaios/eos-agent-team.git ../team
+          go mod download
+      - name: Verify locked sources without credentials
+        working-directory: app
+        run: |
+          set -euo pipefail
+          git -C ../team cat-file -e "$(jq -r .revision team-runtime.lock.json)^{commit}"
+          go mod verify
+          python3 ../eos-core-rs/scripts/verify-beta-catalog.py
   beta-package:
-    if: inputs.channel == 'beta' && inputs.build_target != 'beta-core' && inputs.build_target != 'beta-intel-core' && !inputs.publish
+    if: inputs.channel == 'beta' && inputs.build_target != 'beta-core' && inputs.build_target != 'beta-intel-core' && inputs.build_target != 'beta-preflight' && !inputs.publish
     permissions:
       contents: read
     runs-on: ${{ matrix.runner }}
@@ -247,7 +306,7 @@ jobs:
           $stage = (Resolve-Path "dist/eos-agent_$($env:VERSION.TrimStart('v'))_$env:PLATFORM").Path
           & iscc "/DMyAppVersion=$env:VERSION" "/DStageDir=$stage" installer/beta.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno setup failed" }
-          $install = Join-Path $env:LOCALAPPDATA "Programs/EOS Agent Beta"
+          $install = Join-Path $env:LOCALAPPDATA "Programs\EOS Agent Beta"
           $handler = 'HKCU:\Software\Classes\eosagent\shell\open\command'
           $before = (Get-Item $handler -ErrorAction SilentlyContinue)?.GetValue('')
           $setup = (Resolve-Path "dist/eos-agent-setup-$env:VERSION.exe").Path
@@ -313,7 +372,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   build:
-    if: inputs.channel != 'beta' && inputs.build_target != 'beta-core' && inputs.build_target != 'beta-intel-core'
+    if: inputs.channel != 'beta' && inputs.build_target != 'beta-core' && inputs.build_target != 'beta-intel-core' && inputs.build_target != 'beta-preflight'
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ${{ matrix.runner }}
     strategy:

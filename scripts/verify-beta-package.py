@@ -44,6 +44,9 @@ def verify():
               'generated_at', 'source_fetched_at', 'attribution')
     assert json.loads((root / 'model-catalog-manifest.json').read_bytes()) == {k: batch[k] for k in fields}
     assert sha(root / 'MODEL-CATALOG-LICENSE.txt') == sha(Path('../eos-core-rs/catalogs/beta/MODELS-DEV-LICENSE'))
+    embedded = json.loads(subprocess.check_output([core, '--model-catalog-manifest']))
+    assert embedded['authority'] == 'https://api.eosaios.com'
+    assert all(embedded[key] == batch[key] for key in ('sha256', 'revision', 'source_revision', 'sequence'))
     identity = subprocess.check_output(['go', 'version', '-m', str(app)], text=True)
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     assert 'vcs.revision=' + source in identity and '-tags=eos_noembed,production' in identity
@@ -63,7 +66,7 @@ def verify():
     if ext:
         asset = Path('dist') / f'eos-agent-setup-v{version}.exe'
     proof = dict(channel='beta', platform=platform, version=version, source=source,
-                 core=sha(core), team=sha(helper), application=sha(app), archive=sha(asset))
+                 catalog=embedded['sha256'], core=sha(core), team=sha(helper), application=sha(app), archive=sha(asset))
     (Path('dist') / f'beta-proof-{platform}.json').write_text(json.dumps(proof, indent=2))
 
 
