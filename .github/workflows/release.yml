@@ -76,7 +76,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ "$CORE" == a9d19bc4748642ee5ae36fafb5a7a9b8158b83a5 && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
+          [[ "$CORE" == aeeb958c6dc7e5c65314ecfb25458078ee734e78 && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
       - uses: actions/checkout@v4
         with:
           repository: eosaios/eos-core-rs
@@ -156,7 +156,7 @@ jobs:
           CLI: ${{ inputs.cli_ref }}
           CORE: ${{ inputs.core_ref }}
         run: |
-          [[ "$APP" =~ ^[0-9a-f]{40}$ && "$CLI" =~ ^[0-9a-f]{40}$ && "$CORE" == a9d19bc4748642ee5ae36fafb5a7a9b8158b83a5 ]]
+          [[ "$APP" =~ ^[0-9a-f]{40}$ && "$CLI" =~ ^[0-9a-f]{40}$ && "$CORE" == aeeb958c6dc7e5c65314ecfb25458078ee734e78 ]]
       - uses: actions/checkout@v4
         with:
           repository: eosaios/eos-app-src
@@ -232,7 +232,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$MODE" == all && "$APP" =~ ^[0-9a-f]{40}$ && "$CLI" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$CORE" == a9d19bc4748642ee5ae36fafb5a7a9b8158b83a5 && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
+          [[ "$CORE" == aeeb958c6dc7e5c65314ecfb25458078ee734e78 && "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]]
       - uses: actions/checkout@v4
         with:
           path: release-tools
